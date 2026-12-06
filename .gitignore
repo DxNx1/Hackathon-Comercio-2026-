@@ -1,0 +1,7 @@
+out/
+comprobantes/
+.idea
+.gitattributes
+*.iml
+*.log
+.env
