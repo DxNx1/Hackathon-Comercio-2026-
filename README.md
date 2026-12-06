@@ -11,3 +11,5 @@ Plataforma web de gestión comercial y reposición predictiva diseñada para alm
 ## Ejecución Local
 1. Clonar el repositorio y copiar `.env.example` a `.env` completando las credenciales.
 2. Ejecutar `Main.java` (levanta el servidor en `http://localhost:8080`).
+
+   © 2026 Cuentas Claras — Todos los derechos reservados.
