@@ -28,6 +28,8 @@ import java.util.Comparator;
 import java.util.Locale;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.text.NumberFormat;
@@ -57,7 +59,7 @@ public class Main {
                     "ALCANCE OBLIGATORIO: Lee meta_contexto.modo_enfoque. Si es GLOBAL, responde sobre todo el negocio usando resumen_global_negocio, resumen_por_sucursal y tablero_completo_familias; prioriza categorías Clase A (Alta rotación) críticas con pedido requerido. Si es CATEGORIA, céntrate en foco_categoria_seleccionada y en la fila de esa misma categoría y sucursal dentro de tablero_completo_familias; indica su importancia_abc y distingue sus cifras de los totales globales. Si preguntan por dinero perdido en modo CATEGORIA, menciona primero la perdida_registrada de esa categoría (por ejemplo, “$0 CLP en esta categoría”) y después aclara la perdida_acumulada_total_global de todo el negocio. Sigue también meta_contexto.instruccion_alcance.\n" +
                     "DATOS: Usa exclusivamente la importancia_abc y cifras del JSON. No inventes datos, categorías ni nombres propios de personas. Copia literalmente los formatos numéricos del JSON: unidades con “u.”, dinero como “$... CLP”, coma decimal y punto de miles; porcentajes con %. No cambies ni recalcules formatos.\n" +
                     "6. PROHIBIDO CITAR CLAVES TÉCNICAS DEL JSON: Nunca escribas nombres de campos internos con guiones bajos como \"pedido_sugerido_total_global\" o \"importancia_abc\" en tu respuesta; tradúcelos siempre a lenguaje natural (ej. \"el pedido sugerido total\" o \"clasificada como Clase B\").\n" +
-                    "PRIORIDAD COMERCIAL: Si una categoría es Clase C (Baja rotación) o tiene “Sin pedido requerido”, no la recomiendes como compra urgente aunque tenga menos de 1 día de stock; sugiere promocionarla y prioriza categorías Clase A con pedido requerido.\n" +
+                    "PRIORIDAD COMERCIAL: Respeta primero el estado_reposicion validado. Stock crítico requiere comunicar el quiebre y el pedido sugerido; mercadería de venta lenta (Clase C y duración mayor a 14 días) requiere recomendar promociones y visibilidad web, sin pedido. No conviertas una categoría lenta en compra urgente.\n" +
                     "Habla siempre de tú (puedes decir “socio”), nunca “usted”. Evita jerga técnica, incluidas MAPE, Holt, YoY y SKU; di “precisión del pronóstico” y “variación anual”. Empieza por la acción principal.\n" +
                     "Devuelve exclusivamente JSON válido con exactamente dos claves: {\"decision_web\":\"consejo breve para pantalla\",\"mensaje_whatsapp\":\"el mismo resumen para WhatsApp\"}. Usa máximo 3 viñetas, **negrita** para web y *negrita* para WhatsApp, y hasta 3 emojis sobrios.";
 
@@ -759,7 +761,8 @@ public class Main {
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("fecha_corte", fecha.toString());
         meta.put("modo_enfoque", modo);
-        meta.put("fuente_datos_activa", "Híbrida (POS en vivo + Historial Kaggle)");
+        meta.put("fuente_datos_activa",
+                "Kaggle histórico para Sucursales 1 y 2; POS a escala local con índice estacional Kaggle para Sucursal 3");
         meta.put("instruccion_alcance", modo.equals("GLOBAL")
                 ? "Analiza todas las sucursales y el negocio completo."
                 : "Analiza exclusivamente la categoría y sucursal seleccionadas; no atribuyas a ellas los totales globales.");
@@ -771,7 +774,7 @@ public class Main {
         int bloqueadasGlobal = 0;
         for (MetricaReposicion metrica : metricas) {
             if (esCriticaReposicion(metrica)) criticasGlobal++;
-            pedidoGlobal = pedidoGlobal.add(valorSeguro(metrica.cantidadReponer()).max(BigDecimal.ZERO));
+            pedidoGlobal = pedidoGlobal.add(cantidadPedidoReposicion(metrica));
             perdidaGlobal = perdidaGlobal.add(valorSeguro(metrica.ventaPerdidaTotal()).max(BigDecimal.ZERO));
             if (metrica.ocultarEnOnline()) bloqueadasGlobal++;
         }
@@ -796,7 +799,7 @@ public class Main {
             for (MetricaReposicion metrica : metricasSucursal) {
                 if (esCriticaReposicion(metrica)) criticas++;
                 if (metrica.ocultarEnOnline()) bloqueadas++;
-                pedido = pedido.add(valorSeguro(metrica.cantidadReponer()).max(BigDecimal.ZERO));
+                pedido = pedido.add(cantidadPedidoReposicion(metrica));
                 perdida = perdida.add(valorSeguro(metrica.ventaPerdidaTotal()).max(BigDecimal.ZERO));
             }
             Map<String, Object> sucursal = new LinkedHashMap<>();
@@ -821,13 +824,20 @@ public class Main {
             fila.put("punto_reorden", formatearUnidades(metrica.puntoReorden()));
             fila.put("reserva_minima_seguridad", formatearUnidades(metrica.stockMinimoDinamico()));
             fila.put("duracion_estimada", formatearDias(metrica.diasHastaQuiebre()));
-            fila.put("pedido_sugerido", metrica.cantidadReponer() == null || metrica.cantidadReponer().signum() <= 0
-                    ? "Sin pedido requerido" : formatearUnidades(metrica.cantidadReponer()));
+            String estadoReposicion = estadoReposicion(metrica);
+            fila.put("estado_reposicion", estadoReposicion);
+            BigDecimal cantidadPedido = cantidadPedidoReposicion(metrica);
+            fila.put("pedido_sugerido", cantidadPedido.signum() > 0
+                    ? formatearUnidades(cantidadPedido) : "Sin pedido requerido");
             fila.put("estado_tienda_web", metrica.ocultarEnOnline()
                     ? "Bloqueada en Web (Protección quiebre)" : "Visible en Web");
             fila.put("perdida_registrada", formatearDinero(metrica.ventaPerdidaTotal()));
-            fila.put("diagnostico_sistema", metrica.diagnosticoRotacion() == null
-                    ? "Sin diagnóstico disponible" : metrica.diagnosticoRotacion());
+            fila.put("diagnostico_sistema", diagnosticoReposicion(metrica));
+            fila.put("recomendacion_comercial", estadoReposicion.equals("VENTA_LENTA")
+                    ? "Lanzar oferta para recuperar caja y mejorar visibilidad web"
+                    : estadoReposicion.equals("STOCK_CRITICO")
+                        ? "Reponer según la cantidad sugerida y priorizar el riesgo de quiebre"
+                        : "Mantener nivel de stock");
             tablero.add(fila);
         }
         contexto.put("tablero_completo_familias", tablero);
@@ -875,6 +885,11 @@ public class Main {
         foco.put("sucursal", limpiarNombreSucursal(seleccionada.tiendaNombre(), tienda));
         foco.put("categoria", traducirFamilia(seleccionada.familia()));
         foco.put("importancia_abc", traducirImportanciaAbc(seleccionada.clasificacionAbc()));
+        foco.put("estado_reposicion", estadoReposicion(seleccionada));
+        foco.put("diagnostico_reposicion", diagnosticoReposicion(seleccionada));
+        BigDecimal cantidadPedido = cantidadPedidoReposicion(seleccionada);
+        foco.put("pedido_sugerido", cantidadPedido.signum() > 0
+                ? formatearUnidades(cantidadPedido) : "Sin pedido requerido");
         foco.put("precision_pronostico_ia", formatearPorcentaje(precisionIA));
         foco.put("precision_promedio_tradicional", formatearPorcentaje(precisionTradicional));
         foco.put("ventaja_ia_sobre_tradicional", precisionIA == null || precisionTradicional == null
@@ -920,8 +935,8 @@ public class Main {
     }
 
     private static boolean esCriticaReposicion(MetricaReposicion metrica) {
-        return metrica.diasHastaQuiebre() != null
-                && metrica.diasHastaQuiebre().compareTo(BigDecimal.valueOf(3)) < 0;
+        return valorSeguro(metrica.stockActualEstimado())
+                .compareTo(valorSeguro(metrica.puntoReorden())) <= 0;
     }
 
     private static BigDecimal valorSeguro(BigDecimal valor) {
@@ -1205,14 +1220,14 @@ public class Main {
             BigDecimal dias = stockReal == null
                     ? diasBase
                     : diasBase.multiply(stock).divide(stockBase.max(BigDecimal.ONE), 4, RoundingMode.HALF_UP);
-            BigDecimal puntoReorden = metrica.puntoReorden() == null
-                    ? BigDecimal.ZERO : metrica.puntoReorden();
-            BigDecimal reponer = puntoReorden.subtract(stock).max(BigDecimal.ZERO)
-                    .setScale(0, RoundingMode.CEILING);
+            BigDecimal demandaDiaria = demandaDiariaEstimada(stock, dias);
+            BigDecimal reserva = valorSeguro(metrica.stockMinimoDinamico()).max(BigDecimal.ZERO);
+            BigDecimal puntoReorden = calcularPuntoReorden(metrica.familia(), reserva, demandaDiaria);
+            BigDecimal reponer = calcularCantidadReponer(stock, puntoReorden);
             return new MetricaReposicion(
                     metrica.id(), metrica.tiendaId(),
                     limpiarNombreSucursal(metrica.tiendaNombre(), metrica.tiendaId()), metrica.familia(),
-                    metrica.clasificacionAbc(), stock, metrica.stockMinimoDinamico(), puntoReorden,
+                    metrica.clasificacionAbc(), stock, reserva, puntoReorden,
                     reponer, dias, metrica.ventaPerdidaTotal(), metrica.diagnosticoRotacion(),
                     traducirAccionReposicion(metrica.accionSugerida()), dias.compareTo(new BigDecimal("2.0")) < 0
             );
@@ -1223,32 +1238,462 @@ public class Main {
 
     private static Map<String, Object> calcularSerieTemporal(
             String familia, int tiendaId, LocalDate fechaCorte, LocalDate hoy) {
-        LocalDate inicioVentana = fechaCorte.minusDays(60);
-        LocalDate finVentana = fechaCorte.plusDays(28);
+        LocalDate corteModelo = fechaCorte.equals(hoy) ? hoy.minusDays(1) : fechaCorte;
+        LocalDate inicioVentana = corteModelo.minusDays(60);
+        LocalDate finVentana = corteModelo.plusDays(28);
         LocalDate inicioConsulta = inicioVentana.minusDays(400);
+        LocalDate finDatosReales = finVentana.isBefore(hoy.minusDays(1)) ? finVentana : hoy.minusDays(1);
         Map<LocalDate, PuntoPrediccion> datosKaggle = tablaDisponible("predicciones_demanda")
                 ? consultarPrediccionesDemanda(familia, tiendaId, inicioConsulta, finVentana)
                 : Map.of();
         Map<LocalDate, BigDecimal> ventasReales = new HashMap<>();
         datosKaggle.forEach((fecha, punto) -> {
-            if (punto.ventaReal() != null) ventasReales.put(fecha, punto.ventaReal());
+            if (fecha.isBefore(hoy) && !fecha.isAfter(finDatosReales) && punto.ventaReal() != null) {
+                ventasReales.put(fecha, punto.ventaReal());
+            }
         });
-        boolean integraVentasPos = tiendaId == 1 || datosKaggle.isEmpty();
-        if (integraVentasPos) {
-            ventasReales.putAll(consultarVentasDiarias(familia, inicioConsulta, hoy));
+        if ((tiendaId == 1 || tiendaId == 2) && fechaCorte.equals(hoy)) {
+            alinearUltimaObservacionKaggleConAyer(ventasReales, hoy);
         }
-        LocalDate inicioVentanaHistorica = fechaCorte.minusDays(60);
+
+        boolean integraVentasPos = tiendaId == 3;
+        Map<LocalDate, BigDecimal> ventasPosGenerales = Map.of();
+        LocalDate primerDiaPos = null;
+        if (integraVentasPos) {
+            Map<LocalDate, BigDecimal> ventasPosCategoria =
+                    consultarVentasDiarias(familia, inicioConsulta, finDatosReales);
+            ventasPosGenerales = consultarVentasDiarias(null, inicioConsulta, finDatosReales);
+            ventasReales.clear();
+            primerDiaPos = ventasPosGenerales.keySet().stream()
+                    .min(LocalDate::compareTo).orElse(null);
+            if (primerDiaPos != null) {
+                for (LocalDate fecha = primerDiaPos; !fecha.isAfter(finDatosReales); fecha = fecha.plusDays(1)) {
+                    ventasReales.put(fecha, ventasPosCategoria.getOrDefault(fecha, BigDecimal.ZERO));
+                }
+            }
+        }
+
+        LocalDate inicioTemporada = corteModelo.minusDays(60);
+        Map<LocalDate, BigDecimal> datosEstacionales = new HashMap<>();
+        Map<LocalDate, BigDecimal> serieParaIndices = integraVentasPos ? new HashMap<>() : ventasReales;
+        if (integraVentasPos) {
+            datosKaggle.forEach((fecha, punto) -> {
+                if (!fecha.isAfter(corteModelo) && punto.ventaReal() != null) {
+                    serieParaIndices.put(fecha, punto.ventaReal());
+                }
+            });
+        }
+        serieParaIndices.forEach((fecha, valor) -> {
+            if (!fecha.isBefore(inicioTemporada) && !fecha.isAfter(corteModelo)) {
+                datosEstacionales.put(fecha, valor);
+            }
+        });
+        IndicesEstacionales indicesEstacionales = calcularIndicesEstacionales(datosEstacionales);
+
+        LocalDate inicioPosPromedio = primerDiaPos == null || primerDiaPos.isBefore(inicioTemporada)
+                ? inicioTemporada : primerDiaPos;
+        BigDecimal promedioPosCategoria = promedioDiasCalendario(ventasReales, inicioPosPromedio, corteModelo);
+        BigDecimal promedioPosGeneral = promedioDiasCalendario(ventasPosGenerales, inicioPosPromedio, corteModelo);
+        long diasConVentaCategoria = ventasReales.entrySet().stream()
+                .filter(entrada -> !entrada.getKey().isBefore(inicioTemporada)
+                        && !entrada.getKey().isAfter(corteModelo)
+                        && entrada.getValue().signum() > 0)
+                .count();
+        boolean usarFallbackPos = integraVentasPos && diasConVentaCategoria < 7;
+        BigDecimal anclaDemanda = usarFallbackPos ? promedioPosGeneral : promedioPosCategoria;
+        BigDecimal escalaPos = integraVentasPos && promedioPosCategoria.signum() > 0
+                ? anclaDemanda.divide(promedioPosCategoria, 8, RoundingMode.HALF_UP)
+                : BigDecimal.ONE;
+
+        List<Map.Entry<LocalDate, BigDecimal>> observaciones = ventasReales.entrySet().stream()
+                .filter(entrada -> !entrada.getKey().isAfter(corteModelo))
+                .sorted(Map.Entry.comparingByKey())
+                .toList();
+        Map<LocalDate, BigDecimal> prediccionesHistoricas = new HashMap<>();
+        Map<LocalDate, BigDecimal> baselineHistorico = new HashMap<>();
+        BigDecimal nivel = null;
+        BigDecimal tendencia = BigDecimal.ZERO;
+        BigDecimal sumaEntrenamiento = BigDecimal.ZERO;
+        int cantidadEntrenamiento = 0;
+        LocalDate ultimaObservacion = null;
+        BigDecimal alpha = new BigDecimal("0.25");
+        BigDecimal beta = new BigDecimal("0.10");
+        BigDecimal phi = new BigDecimal("0.85");
+        for (Map.Entry<LocalDate, BigDecimal> observacion : observaciones) {
+            LocalDate fecha = observacion.getKey();
+            BigDecimal factor = factorEstacional(fecha, indicesEstacionales);
+            BigDecimal realEscalado = observacion.getValue().multiply(escalaPos);
+            BigDecimal realDesestacionalizado = realEscalado.divide(factor, 8, RoundingMode.HALF_UP);
+            if (nivel != null) {
+                int diasTranscurridos = Math.max(1, (int) ChronoUnit.DAYS.between(ultimaObservacion, fecha));
+                BigDecimal nivelPredicho = proyectarNivel(nivel, tendencia, diasTranscurridos);
+                prediccionesHistoricas.put(fecha, nivelPredicho.multiply(factor)
+                        .setScale(2, RoundingMode.HALF_UP));
+                if (cantidadEntrenamiento > 0) {
+                    baselineHistorico.put(fecha, sumaEntrenamiento
+                            .divide(BigDecimal.valueOf(cantidadEntrenamiento), 8, RoundingMode.HALF_UP)
+                            .multiply(factor).setScale(2, RoundingMode.HALF_UP));
+                }
+                BigDecimal nivelSiguiente = alpha.multiply(realDesestacionalizado)
+                        .add(BigDecimal.ONE.subtract(alpha).multiply(nivelPredicho));
+                BigDecimal tendenciaDiaria = nivelSiguiente.subtract(nivel)
+                        .divide(BigDecimal.valueOf(diasTranscurridos), 8, RoundingMode.HALF_UP);
+                tendencia = beta.multiply(tendenciaDiaria)
+                        .add(BigDecimal.ONE.subtract(beta).multiply(tendencia)
+                                .multiply(BigDecimal.valueOf(Math.pow(phi.doubleValue(), diasTranscurridos))));
+                nivel = nivelSiguiente;
+            } else {
+                nivel = realDesestacionalizado;
+            }
+            sumaEntrenamiento = sumaEntrenamiento.add(realDesestacionalizado);
+            cantidadEntrenamiento++;
+            ultimaObservacion = fecha;
+        }
+
+        boolean tieneModelo = nivel != null;
+        if (integraVentasPos && usarFallbackPos && anclaDemanda.signum() > 0) {
+            nivel = nivel == null ? anclaDemanda : nivel.max(anclaDemanda);
+            tieneModelo = true;
+        }
+        BigDecimal promedioModelo = cantidadEntrenamiento == 0 ? anclaDemanda
+                : sumaEntrenamiento.divide(BigDecimal.valueOf(cantidadEntrenamiento), 8, RoundingMode.HALF_UP);
+        if (usarFallbackPos) promedioModelo = promedioModelo.max(anclaDemanda);
+        if (tieneModelo && ultimaObservacion != null && ultimaObservacion.isBefore(corteModelo)) {
+            int diasHastaCorte = (int) ChronoUnit.DAYS.between(ultimaObservacion, corteModelo);
+            nivel = proyectarNivel(nivel, tendencia, diasHastaCorte);
+            tendencia = tendencia.multiply(BigDecimal.valueOf(Math.pow(phi.doubleValue(), diasHastaCorte)));
+        }
+
+        Map<LocalDate, BigDecimal> prediccionesFuturas = new HashMap<>();
+        Map<LocalDate, BigDecimal> baselineFuturo = new HashMap<>();
+        Map<LocalDate, BigDecimal> limitesInferiores = new HashMap<>();
+        Map<LocalDate, BigDecimal> limitesSuperiores = new HashMap<>();
+        BigDecimal mediaEntrenamiento = promedioModelo;
+        double coeficienteVariacion = calcularCoeficienteVariacion(observaciones, escalaPos);
+        if (tieneModelo) {
+            for (LocalDate fecha = corteModelo.plusDays(1); !fecha.isAfter(finVentana); fecha = fecha.plusDays(1)) {
+                int horizonte = (int) ChronoUnit.DAYS.between(corteModelo, fecha);
+                BigDecimal factor = factorEstacional(fecha, indicesEstacionales);
+                BigDecimal base = proyectarNivel(nivel, tendencia, horizonte);
+                BigDecimal prediccion = base.multiply(factor).max(BigDecimal.ZERO)
+                        .setScale(2, RoundingMode.HALF_UP);
+                BigDecimal baseline = mediaEntrenamiento.multiply(factor).max(BigDecimal.ZERO)
+                        .setScale(2, RoundingMode.HALF_UP);
+                double margen = Math.max(0.08, coeficienteVariacion) * (1.0 + horizonte * 0.015);
+                prediccionesFuturas.put(fecha, prediccion);
+                baselineFuturo.put(fecha, baseline);
+                limitesInferiores.put(fecha, BigDecimal.valueOf(prediccion.doubleValue() * (1.0 - margen))
+                        .max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
+                limitesSuperiores.put(fecha, BigDecimal.valueOf(prediccion.doubleValue() * (1.0 + margen))
+                        .setScale(2, RoundingMode.HALF_UP));
+            }
+        }
+
+        boolean modoHoldOut = fechaCorte.isBefore(hoy);
+        ResultadoValidacion resultadoValidacion = evaluarHoldOutWalkForward(ventasReales, hoy);
+        int diasEvaluadosHoldOut = resultadoValidacion.diasEvaluados();
+        BigDecimal aciertoIA = resultadoValidacion.precisionIA();
+        BigDecimal aciertoBaseline = resultadoValidacion.precisionBaseline();
+        BigDecimal sumaVentasObservadasHistoricas = BigDecimal.ZERO;
+        int diasHistoricosObservados = 0;
+        for (LocalDate fecha = inicioVentana; !fecha.isAfter(corteModelo); fecha = fecha.plusDays(1)) {
+            BigDecimal ventaReal = ventasReales.get(fecha);
+            if (ventaReal == null) continue;
+            sumaVentasObservadasHistoricas = sumaVentasObservadasHistoricas.add(ventaReal.max(BigDecimal.ZERO));
+            diasHistoricosObservados++;
+        }
+        BigDecimal promedioHistoricoGrafico = diasHistoricosObservados == 0 ? null
+                : sumaVentasObservadasHistoricas.divide(
+                        BigDecimal.valueOf(diasHistoricosObservados), 2, RoundingMode.HALF_UP);
+
+        List<PuntoPrediccion> puntos = new ArrayList<>();
+        for (LocalDate fecha = inicioVentana; !fecha.isAfter(finVentana); fecha = fecha.plusDays(1)) {
+            boolean esPronostico = fecha.isAfter(corteModelo);
+            BigDecimal real = ventasReales.get(fecha);
+            BigDecimal prediccion = esPronostico ? prediccionesFuturas.get(fecha) : null;
+            BigDecimal baseline = esPronostico ? baselineFuturo.get(fecha)
+                    : promedioModelo.multiply(factorEstacional(fecha, indicesEstacionales))
+                            .setScale(2, RoundingMode.HALF_UP);
+            puntos.add(new PuntoPrediccion(fecha, esPronostico ? "PRONOSTICO" : "HISTORICO",
+                    real, prediccion, limitesInferiores.get(fecha), limitesSuperiores.get(fecha),
+                    baseline, aciertoIA, aciertoBaseline));
+        }
+        boolean serieDisponible = !puntos.isEmpty();
+        Map<String, Object> respuesta = new LinkedHashMap<>();
+        respuesta.put("puntos", puntos);
+        respuesta.put("tiendaId", tiendaId);
+        respuesta.put("familia", traducirFamilia(familia));
+        respuesta.put("ventasPosIntegradas", integraVentasPos);
+        respuesta.put("fallbackPromedioPosGeneral", usarFallbackPos);
+        respuesta.put("modoHoldOut", modoHoldOut);
+        respuesta.put("diasEvaluadosHoldOut", diasEvaluadosHoldOut);
+        respuesta.put("metricaPrecision", "WAPE");
+        respuesta.put("aciertoIA", aciertoIA);
+        respuesta.put("aciertoBaseline", aciertoBaseline);
+        respuesta.put("serieDisponible", serieDisponible);
+        respuesta.put("promedioHistoricoGrafico", promedioHistoricoGrafico);
+        return respuesta;
+    }
+
+    private static void alinearUltimaObservacionKaggleConAyer(
+            Map<LocalDate, BigDecimal> ventasReales, LocalDate hoy) {
+        LocalDate ultimoDiaHistorico = ventasReales.keySet().stream()
+                .filter(fecha -> fecha.isBefore(hoy))
+                .max(LocalDate::compareTo)
+                .orElse(null);
+        if (ultimoDiaHistorico == null || !ultimoDiaHistorico.isBefore(hoy.minusDays(1))) return;
+        long desplazamiento = ChronoUnit.DAYS.between(ultimoDiaHistorico, hoy.minusDays(1));
+        Map<LocalDate, BigDecimal> fechasAlineadas = new HashMap<>();
+        ventasReales.forEach((fecha, venta) -> fechasAlineadas.put(fecha.plusDays(desplazamiento), venta));
+        ventasReales.clear();
+        ventasReales.putAll(fechasAlineadas);
+    }
+
+    private static ResultadoValidacion evaluarHoldOutWalkForward(
+            Map<LocalDate, BigDecimal> ventas, LocalDate hoy) {
+        List<Map.Entry<LocalDate, BigDecimal>> observaciones = ventas.entrySet().stream()
+                .filter(entrada -> entrada.getValue() != null && entrada.getKey().isBefore(hoy))
+                .sorted(Map.Entry.comparingByKey())
+                .toList();
+        int inicioHoldOut = Math.max(0, observaciones.size() - 14);
+        BigDecimal errorIA = BigDecimal.ZERO;
+        BigDecimal errorBaseline = BigDecimal.ZERO;
+        BigDecimal sumaReales = BigDecimal.ZERO;
+        int diasEvaluados = 0;
+        for (int indice = inicioHoldOut; indice < observaciones.size(); indice++) {
+            Map.Entry<LocalDate, BigDecimal> objetivo = observaciones.get(indice);
+            LocalDate fecha = objetivo.getKey();
+            List<Map.Entry<LocalDate, BigDecimal>> historia = observaciones.subList(0, indice);
+            BigDecimal prediccionIA = pronosticarHoltSemanal(historia, fecha);
+            BigDecimal prediccionBaseline = calcularSma14(historia, fecha);
+            if (prediccionIA == null || prediccionBaseline == null) continue;
+            BigDecimal real = objetivo.getValue().max(BigDecimal.ZERO);
+            errorIA = errorIA.add(real.subtract(prediccionIA).abs());
+            errorBaseline = errorBaseline.add(real.subtract(prediccionBaseline).abs());
+            sumaReales = sumaReales.add(real);
+            diasEvaluados++;
+        }
+        return new ResultadoValidacion(
+                calcularPrecisionWape(errorIA, sumaReales),
+                calcularPrecisionWape(errorBaseline, sumaReales),
+                diasEvaluados);
+    }
+
+    private static BigDecimal calcularSma14(
+            List<Map.Entry<LocalDate, BigDecimal>> historia, LocalDate fechaObjetivo) {
+        LocalDate inicio = fechaObjetivo.minusDays(14);
+        BigDecimal suma = BigDecimal.ZERO;
+        int diasObservados = 0;
+        for (Map.Entry<LocalDate, BigDecimal> observacion : historia) {
+            if (!observacion.getKey().isBefore(inicio) && observacion.getKey().isBefore(fechaObjetivo)) {
+                suma = suma.add(observacion.getValue());
+                diasObservados++;
+            }
+        }
+        return diasObservados == 0 ? null
+                : suma.divide(BigDecimal.valueOf(diasObservados), 8, RoundingMode.HALF_UP);
+    }
+
+    private static BigDecimal pronosticarHoltSemanal(
+            List<Map.Entry<LocalDate, BigDecimal>> historia, LocalDate fechaObjetivo) {
+        if (historia.isEmpty()) return null;
+        Map<DayOfWeek, BigDecimal> sumaPorDia = new HashMap<>();
+        Map<DayOfWeek, Integer> conteoPorDia = new HashMap<>();
+        BigDecimal sumaHistorica = BigDecimal.ZERO;
+        for (Map.Entry<LocalDate, BigDecimal> observacion : historia) {
+            BigDecimal real = observacion.getValue().max(BigDecimal.ZERO);
+            sumaHistorica = sumaHistorica.add(real);
+            sumaPorDia.merge(observacion.getKey().getDayOfWeek(), real, BigDecimal::add);
+            conteoPorDia.merge(observacion.getKey().getDayOfWeek(), 1, Integer::sum);
+        }
+        BigDecimal promedioHistorico = sumaHistorica.divide(
+                BigDecimal.valueOf(historia.size()), 8, RoundingMode.HALF_UP);
+        Map<DayOfWeek, Double> indicesSemanales = new HashMap<>();
+        double sumaIndices = 0.0;
+        for (DayOfWeek dia : DayOfWeek.values()) {
+            int conteo = conteoPorDia.getOrDefault(dia, 0);
+            double indice = promedioHistorico.signum() > 0 && conteo > 0
+                    ? sumaPorDia.get(dia).divide(BigDecimal.valueOf(conteo), 8, RoundingMode.HALF_UP)
+                            .divide(promedioHistorico, 8, RoundingMode.HALF_UP).doubleValue()
+                    : 1.0;
+            if (conteo > 0) indice = regularizarIndice(indice, conteo);
+            indicesSemanales.put(dia, indice);
+            sumaIndices += indice;
+        }
+        double promedioIndices = sumaIndices / DayOfWeek.values().length;
+        indicesSemanales.replaceAll((dia, indice) -> indice / promedioIndices);
+
+        BigDecimal nivel = null;
+        BigDecimal tendencia = BigDecimal.ZERO;
+        LocalDate ultimaFecha = null;
+        BigDecimal alpha = new BigDecimal("0.25");
+        BigDecimal beta = new BigDecimal("0.10");
+        BigDecimal phi = new BigDecimal("0.85");
+        for (Map.Entry<LocalDate, BigDecimal> observacion : historia) {
+            LocalDate fecha = observacion.getKey();
+            BigDecimal indiceSemanal = BigDecimal.valueOf(
+                    indicesSemanales.getOrDefault(fecha.getDayOfWeek(), 1.0));
+            BigDecimal demandaDesestacionalizada = observacion.getValue().max(BigDecimal.ZERO)
+                    .divide(indiceSemanal, 8, RoundingMode.HALF_UP);
+            if (nivel == null) {
+                nivel = demandaDesestacionalizada;
+            } else {
+                int diasTranscurridos = Math.max(1,
+                        (int) ChronoUnit.DAYS.between(ultimaFecha, fecha));
+                BigDecimal nivelPronosticado = proyectarNivel(nivel, tendencia, diasTranscurridos);
+                BigDecimal nivelSiguiente = alpha.multiply(demandaDesestacionalizada)
+                        .add(BigDecimal.ONE.subtract(alpha).multiply(nivelPronosticado));
+                BigDecimal tendenciaDiaria = nivelSiguiente.subtract(nivel)
+                        .divide(BigDecimal.valueOf(diasTranscurridos), 8, RoundingMode.HALF_UP);
+                tendencia = beta.multiply(tendenciaDiaria)
+                        .add(BigDecimal.ONE.subtract(beta).multiply(tendencia)
+                                .multiply(BigDecimal.valueOf(Math.pow(phi.doubleValue(), diasTranscurridos))));
+                nivel = nivelSiguiente;
+            }
+            ultimaFecha = fecha;
+        }
+        int horizonte = Math.max(1, (int) ChronoUnit.DAYS.between(ultimaFecha, fechaObjetivo));
+        BigDecimal nivelPronosticado = proyectarNivel(nivel, tendencia, horizonte);
+        return nivelPronosticado.multiply(BigDecimal.valueOf(
+                indicesSemanales.getOrDefault(fechaObjetivo.getDayOfWeek(), 1.0)))
+                .max(BigDecimal.ZERO).setScale(8, RoundingMode.HALF_UP);
+    }
+
+    private static BigDecimal promedioDiasCalendario(
+            Map<LocalDate, BigDecimal> ventas, LocalDate desde, LocalDate hasta) {
+        if (ventas.isEmpty() || desde.isAfter(hasta)) return BigDecimal.ZERO;
+        BigDecimal total = BigDecimal.ZERO;
+        for (LocalDate fecha = desde; !fecha.isAfter(hasta); fecha = fecha.plusDays(1)) {
+            total = total.add(ventas.getOrDefault(fecha, BigDecimal.ZERO));
+        }
+        return total.divide(BigDecimal.valueOf(ChronoUnit.DAYS.between(desde, hasta) + 1),
+                8, RoundingMode.HALF_UP);
+    }
+
+    private static IndicesEstacionales calcularIndicesEstacionales(Map<LocalDate, BigDecimal> valores) {
+        if (valores.isEmpty()) return new IndicesEstacionales(Map.of(), Map.of());
+        BigDecimal media = promedio(new ArrayList<>(valores.values()));
+        if (media.signum() <= 0) return new IndicesEstacionales(Map.of(), Map.of());
+        Map<DayOfWeek, BigDecimal> sumasDia = new HashMap<>();
+        Map<DayOfWeek, Integer> conteosDia = new HashMap<>();
+        Map<Integer, BigDecimal> sumasMes = new HashMap<>();
+        Map<Integer, Integer> conteosMes = new HashMap<>();
+        valores.forEach((fecha, valor) -> {
+            sumasDia.merge(fecha.getDayOfWeek(), valor, BigDecimal::add);
+            conteosDia.merge(fecha.getDayOfWeek(), 1, Integer::sum);
+            sumasMes.merge(fecha.getMonthValue(), valor, BigDecimal::add);
+            conteosMes.merge(fecha.getMonthValue(), 1, Integer::sum);
+        });
+        Map<DayOfWeek, Double> porDia = new HashMap<>();
+        sumasDia.forEach((dia, suma) -> porDia.put(dia, regularizarIndice(suma
+                .divide(BigDecimal.valueOf(conteosDia.get(dia)), 8, RoundingMode.HALF_UP)
+                .divide(media, 8, RoundingMode.HALF_UP).doubleValue(), conteosDia.get(dia))));
+        Map<Integer, Double> porMes = new HashMap<>();
+        sumasMes.forEach((mes, suma) -> porMes.put(mes, regularizarIndice(suma
+                .divide(BigDecimal.valueOf(conteosMes.get(mes)), 8, RoundingMode.HALF_UP)
+                .divide(media, 8, RoundingMode.HALF_UP).doubleValue(), conteosMes.get(mes))));
+        return new IndicesEstacionales(porDia, porMes);
+    }
+
+    private static double regularizarIndice(double indice, int observaciones) {
+        double peso = observaciones / (observaciones + 10.0);
+        return limitarIndice(1.0 + (indice - 1.0) * peso);
+    }
+
+    private static double limitarIndice(double indice) {
+        return Math.max(0.5, Math.min(1.8, indice));
+    }
+
+    private static BigDecimal factorEstacional(LocalDate fecha, IndicesEstacionales indices) {
+        return BigDecimal.valueOf(indices.porDia().getOrDefault(fecha.getDayOfWeek(), 1.0)
+                * indices.porMes().getOrDefault(fecha.getMonthValue(), 1.0));
+    }
+
+    private static BigDecimal proyectarNivel(BigDecimal nivel, BigDecimal tendencia, int horizonte) {
+        if (nivel == null) return BigDecimal.ZERO;
+        double dias = Math.max(0, horizonte);
+        double pendienteAmortiguada = tendencia.doubleValue()
+                * (1.0 - Math.pow(0.85, dias)) / (1.0 - 0.85);
+        return BigDecimal.valueOf(Math.max(0.0, nivel.doubleValue() + pendienteAmortiguada));
+    }
+
+    private static double calcularCoeficienteVariacion(
+            List<Map.Entry<LocalDate, BigDecimal>> observaciones, BigDecimal escala) {
+        List<BigDecimal> valores = observaciones.stream()
+                .map(Map.Entry::getValue)
+                .map(valor -> valor.multiply(escala))
+                .toList();
+        BigDecimal media = promedio(valores);
+        if (media.signum() <= 0) return 0.0;
+        BigDecimal sumaCuadrados = BigDecimal.ZERO;
+        for (BigDecimal valor : valores) {
+            BigDecimal diferencia = valor.subtract(media);
+            sumaCuadrados = sumaCuadrados.add(diferencia.multiply(diferencia));
+        }
+        double desviacion = Math.sqrt(sumaCuadrados
+                .divide(BigDecimal.valueOf(valores.size()), 12, RoundingMode.HALF_UP).doubleValue());
+        return desviacion / media.doubleValue();
+    }
+
+    private static BigDecimal calcularPrecisionWape(BigDecimal errorAbsoluto, BigDecimal ventasReales) {
+        if (ventasReales == null || ventasReales.signum() <= 0) return null;
+        return BigDecimal.ONE.subtract(valorSeguro(errorAbsoluto).divide(ventasReales, 8, RoundingMode.HALF_UP))
+                .multiply(BigDecimal.valueOf(100)).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private record IndicesEstacionales(
+            Map<DayOfWeek, Double> porDia, Map<Integer, Double> porMes) {}
+
+    private record ResultadoValidacion(
+            BigDecimal precisionIA, BigDecimal precisionBaseline, int diasEvaluados) {}
+
+    private static Map<String, Object> calcularSerieTemporalAnterior(
+            String familia, int tiendaId, LocalDate fechaCorte, LocalDate hoy) {
+        LocalDate corteModelo = fechaCorte.equals(hoy) ? hoy.minusDays(1) : fechaCorte;
+        LocalDate inicioVentana = corteModelo.minusDays(60);
+        LocalDate finVentana = corteModelo.plusDays(28);
+        LocalDate inicioConsulta = inicioVentana.minusDays(400);
+        Map<LocalDate, PuntoPrediccion> datosKaggle = tablaDisponible("predicciones_demanda")
+                ? consultarPrediccionesDemanda(familia, tiendaId, inicioConsulta, finVentana)
+                : Map.of();
+        if (fechaCorte.equals(hoy)) {
+            LocalDate ultimoDiaKaggle = datosKaggle.entrySet().stream()
+                    .filter(entrada -> entrada.getValue().ventaReal() != null
+                            && entrada.getKey().isBefore(hoy))
+                    .map(Map.Entry::getKey).max(LocalDate::compareTo).orElse(null);
+            if (ultimoDiaKaggle != null && ultimoDiaKaggle.isBefore(hoy.minusDays(1))) {
+                long diasDesplazamiento = ChronoUnit.DAYS.between(ultimoDiaKaggle, hoy.minusDays(1));
+                Map<LocalDate, PuntoPrediccion> datosAlineados = new HashMap<>();
+                datosKaggle.forEach((fecha, punto) -> {
+                    LocalDate fechaAlineada = fecha.plusDays(diasDesplazamiento);
+                    datosAlineados.put(fechaAlineada, new PuntoPrediccion(
+                            fechaAlineada, punto.tipoDato(), punto.ventaReal(), punto.prediccionProphet(),
+                            punto.limiteInferior(), punto.limiteSuperior(), punto.prediccionBaseline(),
+                            punto.mapeProphet(), punto.mapeBaseline()));
+                });
+                datosKaggle = datosAlineados;
+            }
+        }
+        Map<LocalDate, BigDecimal> ventasReales = new HashMap<>();
+        datosKaggle.forEach((fecha, punto) -> {
+            if (punto.ventaReal() != null && fecha.isBefore(hoy)) ventasReales.put(fecha, punto.ventaReal());
+        });
+        boolean integraVentasPos = tiendaId == 3;
+        if (integraVentasPos) {
+            ventasReales.putAll(consultarVentasDiarias(familia, inicioConsulta, hoy.minusDays(1)));
+        }
+        LocalDate inicioVentanaHistorica = corteModelo.minusDays(60);
         BigDecimal promedioHistorico = promedio(ventasReales.entrySet().stream()
                 .filter(entrada -> !entrada.getKey().isBefore(inicioVentanaHistorica)
-                        && !entrada.getKey().isAfter(fechaCorte)
+                        && !entrada.getKey().isAfter(corteModelo)
                         && entrada.getValue() != null
                         && entrada.getValue().signum() >= 0)
                 .map(Map.Entry::getValue)
                 .toList());
         LocalDate inicioEntrenamiento = datosKaggle.keySet().stream()
-                .filter(fecha -> !fecha.isAfter(fechaCorte)).min(LocalDate::compareTo)
-                .orElseGet(() -> ventasReales.keySet().stream().filter(fecha -> !fecha.isAfter(fechaCorte))
-                        .min(LocalDate::compareTo).orElse(fechaCorte));
+                .filter(fecha -> !fecha.isAfter(corteModelo)).min(LocalDate::compareTo)
+                .orElseGet(() -> ventasReales.keySet().stream().filter(fecha -> !fecha.isAfter(corteModelo))
+                        .min(LocalDate::compareTo).orElse(corteModelo));
 
         List<LocalDate> fechasEntrenamiento = new ArrayList<>();
         List<BigDecimal> realesEntrenamiento = new ArrayList<>();
@@ -1256,7 +1701,7 @@ public class Main {
         Map<YearMonth, Integer> diasPorMes = new HashMap<>();
         BigDecimal sumaEntrenamiento = BigDecimal.ZERO;
         int diasEntrenamiento = 0;
-        for (LocalDate fecha = inicioEntrenamiento; !fecha.isAfter(fechaCorte); fecha = fecha.plusDays(1)) {
+        for (LocalDate fecha = inicioEntrenamiento; !fecha.isAfter(corteModelo); fecha = fecha.plusDays(1)) {
             BigDecimal real = ventasReales.getOrDefault(fecha, BigDecimal.ZERO);
             fechasEntrenamiento.add(fecha);
             realesEntrenamiento.add(real);
@@ -1390,12 +1835,12 @@ public class Main {
         List<PuntoPrediccion> serie = new ArrayList<>();
         for (LocalDate fecha = inicioVentana; !fecha.isAfter(finVentana); fecha = fecha.plusDays(1)) {
             BigDecimal basePredicha;
-            if (!fecha.isAfter(fechaCorte)) {
+            if (!fecha.isAfter(corteModelo)) {
                 int indice = (int) ChronoUnit.DAYS.between(inicioEntrenamiento, fecha);
                 if (indice < 0 || indice >= nivelesHistoricos.size()) continue;
                 basePredicha = nivelesHistoricos.get(indice);
             } else {
-                int horizonte = (int) java.time.temporal.ChronoUnit.DAYS.between(fechaCorte, fecha);
+                int horizonte = (int) java.time.temporal.ChronoUnit.DAYS.between(corteModelo, fecha);
                 double dampedSlope = tendenciaCorte.doubleValue()
                         * (1.0 - Math.pow(0.85, horizonte)) / (1.0 - 0.85);
                 basePredicha = BigDecimal.valueOf(Math.max(0.0, nivelCorte.doubleValue() + dampedSlope));
@@ -1406,7 +1851,7 @@ public class Main {
             BigDecimal prediccionCalculada = basePredicha.multiply(estacionalidadDia)
                     .max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
             PuntoPrediccion kaggle = datosKaggle.get(fecha);
-            boolean usarModeloReentrenado = fechaCorte.isBefore(hoy) && fecha.isAfter(fechaCorte);
+            boolean usarModeloReentrenado = fechaCorte.isBefore(hoy) && fecha.isAfter(corteModelo);
             BigDecimal prediccion = !usarModeloReentrenado && kaggle != null && kaggle.prediccionProphet() != null
                     ? kaggle.prediccionProphet() : prediccionCalculada;
             BigDecimal baseline = promedioHistorico.setScale(2, RoundingMode.HALF_UP);
@@ -1417,16 +1862,14 @@ public class Main {
             BigDecimal limiteSuperior = kaggle == null ? null : kaggle.limiteSuperior();
             BigDecimal ventaReal;
             String tipoDato;
-            if (!fecha.isAfter(fechaCorte)) {
+            if (!fecha.isAfter(corteModelo)) {
                 tipoDato = "HISTORICO";
                 ventaReal = ventasReales.get(fecha);
-                if (fecha.equals(hoy) && (ventaReal == null || ventaReal.signum() == 0)) ventaReal = null;
             } else {
                 tipoDato = "PRONOSTICO";
-                ventaReal = fecha.isAfter(hoy) ? null : ventasReales.get(fecha);
-                if (fecha.equals(hoy) && (ventaReal == null || ventaReal.signum() == 0)) ventaReal = null;
+                ventaReal = fecha.isAfter(hoy.minusDays(1)) ? null : ventasReales.get(fecha);
                 if (usarModeloReentrenado || limiteInferior == null || limiteSuperior == null) {
-                    int horizonte = (int) ChronoUnit.DAYS.between(fechaCorte, fecha);
+                    int horizonte = (int) ChronoUnit.DAYS.between(corteModelo, fecha);
                     double margen = Math.max(0.08, cv) * (1.0 + horizonte * 0.015);
                     limiteInferior = BigDecimal.valueOf(prediccion.doubleValue() * (1.0 - margen))
                             .max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
@@ -1495,6 +1938,7 @@ public class Main {
                 FROM predicciones_demanda
                 WHERE tienda_id = ? AND UPPER(TRIM(familia)) = ?
                   AND fecha >= ? AND fecha <= ?
+                  AND fecha < (CURRENT_TIMESTAMP AT TIME ZONE 'America/Santiago')::date
                 ORDER BY fecha
                 """;
         Map<LocalDate, PuntoPrediccion> predicciones = new HashMap<>();
@@ -1552,6 +1996,8 @@ public class Main {
                 LEFT JOIN categoria c ON p.id_categoria = c.id_categoria
                 WHERE (v.fecha AT TIME ZONE 'America/Santiago')::date >= ?
                   AND (v.fecha AT TIME ZONE 'America/Santiago')::date <= ?
+                  AND (v.fecha AT TIME ZONE 'America/Santiago')::date
+                        < (CURRENT_TIMESTAMP AT TIME ZONE 'America/Santiago')::date
                 GROUP BY c.id_categoria, c.nombre, (v.fecha AT TIME ZONE 'America/Santiago')::date
                 ORDER BY fecha
                 """;
@@ -1561,7 +2007,7 @@ public class Main {
             sentencia.setObject(2, hasta);
             try (ResultSet resultado = sentencia.executeQuery()) {
                 while (resultado.next()) {
-                    if (coincideCategoria(resultado.getString("nombre_categoria"), familia,
+                    if (familia == null || coincideCategoria(resultado.getString("nombre_categoria"), familia,
                             resultado.getInt("id_categoria"))) {
                         ventas.merge(resultado.getDate("fecha").toLocalDate(),
                                 resultado.getBigDecimal("unidades_vendidas"), BigDecimal::add);
@@ -1576,9 +2022,18 @@ public class Main {
 
     private static List<MetricaReposicion> obtenerMetricasInteligencia(
             PrediccionDAO dao, Integer tiendaIdFiltro) {
+        return obtenerMetricasInteligencia(dao, tiendaIdFiltro, null);
+    }
+
+    private static List<MetricaReposicion> obtenerMetricasInteligencia(
+            PrediccionDAO dao, Integer tiendaIdFiltro, Map<String, BigDecimal> preciosPromedioCategoria) {
         Map<String, ActividadVentaFamilia> actividad = consultarActividadVentasFamilia(
                 LocalDate.now(ZoneId.of("America/Santiago")).minusDays(29),
                 LocalDate.now(ZoneId.of("America/Santiago")));
+        if (preciosPromedioCategoria != null) {
+            actividad.forEach((familia, venta) ->
+                    preciosPromedioCategoria.put(normalizarFamilia(familia), venta.precioPromedio));
+        }
         boolean hayMetricasKaggle = tablaDisponible("metricas_reposicion");
         List<MetricaReposicion> metricas;
         if (!hayMetricasKaggle) {
@@ -1589,9 +2044,9 @@ public class Main {
                     ? calcularMetricasLocales(tiendaIdFiltro)
                     : cargadas.stream().map(Main::normalizarSucursalMetrica).toList();
         } else {
-            List<MetricaReposicion> locales = sincronizarMetricasReposicion(dao, 1);
+            List<MetricaReposicion> locales = sincronizarMetricasReposicion(dao, 3);
             List<MetricaReposicion> kaggle = dao.listarMetricasPriorizadas(null).stream()
-                    .filter(metrica -> metrica.tiendaId() != 1)
+                    .filter(metrica -> metrica.tiendaId() != 3)
                     .map(Main::normalizarSucursalMetrica).toList();
             metricas = new ArrayList<>(locales);
             metricas.addAll(kaggle);
@@ -1600,10 +2055,12 @@ public class Main {
             }
             if (metricas.isEmpty()) metricas = calcularMetricasLocales(tiendaIdFiltro);
         }
-        if (actividad.isEmpty()) return metricas;
+        if (actividad.isEmpty()) {
+            return metricas.stream().map(Main::enriquecerDiagnosticoReposicion).toList();
+        }
 
         return metricas.stream().map(metrica -> {
-            if (metrica.tiendaId() != 1) return metrica;
+            if (metrica.tiendaId() != 3) return metrica;
             ActividadVentaFamilia venta = actividad.get(normalizarFamilia(metrica.familia()));
             if (venta == null || venta.unidades.signum() <= 0) return metrica;
             BigDecimal demandaDiaria = venta.unidades.divide(BigDecimal.valueOf(30), 8, RoundingMode.HALF_UP);
@@ -1611,33 +2068,115 @@ public class Main {
                     ? BigDecimal.ZERO : metrica.stockActualEstimado().max(BigDecimal.ZERO);
             BigDecimal dias = demandaDiaria.signum() > 0
                     ? stock.divide(demandaDiaria, 4, RoundingMode.HALF_UP) : BigDecimal.valueOf(999);
-            BigDecimal unidadesReponer = demandaDiaria.multiply(BigDecimal.valueOf(14))
-                    .subtract(stock).max(BigDecimal.ZERO).setScale(0, RoundingMode.HALF_UP);
+            BigDecimal reserva = valorSeguro(metrica.stockMinimoDinamico()).max(BigDecimal.ZERO);
+            BigDecimal puntoReorden = calcularPuntoReorden(metrica.familia(), reserva, demandaDiaria);
+            BigDecimal unidadesReponer = calcularCantidadReponer(stock, puntoReorden);
             BigDecimal perdida = demandaDiaria.subtract(stock).max(BigDecimal.ZERO)
                     .multiply(venta.precioPromedio).setScale(0, RoundingMode.HALF_UP);
             return new MetricaReposicion(
                     metrica.id(), metrica.tiendaId(), limpiarNombreSucursal(metrica.tiendaNombre(), metrica.tiendaId()),
-                    metrica.familia(), metrica.clasificacionAbc(), stock, metrica.stockMinimoDinamico(),
-                    metrica.puntoReorden(), unidadesReponer, dias, perdida, metrica.diagnosticoRotacion(),
+                    metrica.familia(), metrica.clasificacionAbc(), stock, reserva,
+                    puntoReorden, unidadesReponer, dias, perdida, metrica.diagnosticoRotacion(),
                     metrica.accionSugerida(), dias.compareTo(BigDecimal.valueOf(2)) < 0
             );
-        }).sorted(Comparator.comparing(MetricaReposicion::diasHastaQuiebre)
+        }).map(Main::enriquecerDiagnosticoReposicion)
+                .sorted(Comparator.comparing(MetricaReposicion::diasHastaQuiebre)
                 .thenComparing(MetricaReposicion::clasificacionAbc, Comparator.nullsLast(String::compareTo)))
                 .toList();
     }
 
+    private static MetricaReposicion enriquecerDiagnosticoReposicion(MetricaReposicion metrica) {
+        String estado = estadoReposicion(metrica);
+        String diagnostico = diagnosticoReposicion(metrica);
+        BigDecimal cantidad = estado.equals("STOCK_CRITICO")
+                ? valorSeguro(metrica.cantidadReponer()).max(BigDecimal.ZERO) : BigDecimal.ZERO;
+        return new MetricaReposicion(
+                metrica.id(), metrica.tiendaId(), metrica.tiendaNombre(), metrica.familia(),
+                metrica.clasificacionAbc(),
+                metrica.stockActualEstimado(), metrica.stockMinimoDinamico(), metrica.puntoReorden(),
+                cantidad, metrica.diasHastaQuiebre(), metrica.ventaPerdidaTotal(),
+                estado.equals("VENTA_LENTA") ? "NO_SE_QUIERE" : metrica.diagnosticoRotacion(),
+                diagnostico, metrica.ocultarEnOnline()
+        );
+    }
+
     private static MetricaReposicion normalizarSucursalMetrica(MetricaReposicion metrica) {
+        BigDecimal stock = valorSeguro(metrica.stockActualEstimado()).max(BigDecimal.ZERO);
+        BigDecimal reserva = valorSeguro(metrica.stockMinimoDinamico()).max(BigDecimal.ZERO);
+        BigDecimal dias = metrica.diasHastaQuiebre();
+        BigDecimal demandaDiaria = demandaDiariaEstimada(stock, dias);
+        BigDecimal puntoReorden = calcularPuntoReorden(metrica.familia(), reserva, demandaDiaria);
+        BigDecimal cantidadReponer = calcularCantidadReponer(stock, puntoReorden);
         return new MetricaReposicion(
                 metrica.id(), metrica.tiendaId(), limpiarNombreSucursal(metrica.tiendaNombre(), metrica.tiendaId()),
-                metrica.familia(), metrica.clasificacionAbc(), metrica.stockActualEstimado(),
-                metrica.stockMinimoDinamico(), metrica.puntoReorden(), metrica.cantidadReponer(),
-                metrica.diasHastaQuiebre(), metrica.ventaPerdidaTotal(), metrica.diagnosticoRotacion(),
+                metrica.familia(), metrica.clasificacionAbc(), stock,
+                reserva, puntoReorden, cantidadReponer,
+                dias, metrica.ventaPerdidaTotal(), metrica.diagnosticoRotacion(),
                 traducirAccionReposicion(metrica.accionSugerida()), metrica.ocultarEnOnline()
         );
     }
 
+    private static BigDecimal demandaDiariaEstimada(BigDecimal stock, BigDecimal diasHastaQuiebre) {
+        if (diasHastaQuiebre != null && diasHastaQuiebre.signum() > 0
+                && stock != null && stock.signum() > 0) {
+            return stock.divide(diasHastaQuiebre, 8, RoundingMode.HALF_UP);
+        }
+        return BigDecimal.ZERO;
+    }
+
+    private static BigDecimal calcularPuntoReorden(
+            String familia, BigDecimal reservaMinima, BigDecimal demandaDiaria) {
+        BigDecimal reserva = valorSeguro(reservaMinima).max(BigDecimal.ZERO);
+        int plazoDias = obtenerLeadTimeDias(familia, null);
+        BigDecimal calculado = reserva.add(valorSeguro(demandaDiaria).max(BigDecimal.ZERO)
+                .multiply(BigDecimal.valueOf(plazoDias)));
+        return calculado.max(reserva.add(BigDecimal.ONE)).setScale(0, RoundingMode.CEILING);
+    }
+
+    private static int obtenerLeadTimeDias(String familia, Integer leadTimeInformado) {
+        if (leadTimeInformado != null && leadTimeInformado > 0) return leadTimeInformado;
+        return switch (normalizarFamilia(familia)) {
+            case "DAIRY", "PRODUCE", "POULTRY", "BREAD/BAKERY" -> 1;
+            default -> 2;
+        };
+    }
+
+    private static BigDecimal calcularCantidadReponer(BigDecimal stock, BigDecimal puntoReorden) {
+        return valorSeguro(puntoReorden).subtract(valorSeguro(stock))
+                .max(BigDecimal.ZERO).setScale(0, RoundingMode.CEILING);
+    }
+
+    private static String estadoReposicion(MetricaReposicion metrica) {
+        if (valorSeguro(metrica.stockActualEstimado())
+                .compareTo(valorSeguro(metrica.puntoReorden())) <= 0) {
+            return "STOCK_CRITICO";
+        }
+        if ("C".equalsIgnoreCase(metrica.clasificacionAbc())
+                && metrica.diasHastaQuiebre() != null
+                && metrica.diasHastaQuiebre().compareTo(BigDecimal.valueOf(14)) > 0) {
+            return "VENTA_LENTA";
+        }
+        return "NORMAL";
+    }
+
+    private static String diagnosticoReposicion(MetricaReposicion metrica) {
+        return switch (estadoReposicion(metrica)) {
+            case "STOCK_CRITICO" -> "Stock crítico: se agota en "
+                    + formatearDias(metrica.diasHastaQuiebre());
+            case "VENTA_LENTA" -> "Mercadería de venta lenta: conviene lanzar oferta para recuperar caja";
+            default -> "Mantener nivel de stock";
+        };
+    }
+
+    private static BigDecimal cantidadPedidoReposicion(MetricaReposicion metrica) {
+        return estadoReposicion(metrica).equals("STOCK_CRITICO")
+                ? valorSeguro(metrica.cantidadReponer()).max(BigDecimal.ZERO) : BigDecimal.ZERO;
+    }
+
     private static Map<String, Object> calcularResumenInteligencia(PrediccionDAO dao, Integer tiendaIdFiltro) {
-        List<MetricaReposicion> metricas = obtenerMetricasInteligencia(dao, tiendaIdFiltro);
+        Map<String, BigDecimal> preciosPromedioCategoria = new HashMap<>();
+        List<MetricaReposicion> metricas = obtenerMetricasInteligencia(
+                dao, tiendaIdFiltro, preciosPromedioCategoria);
         List<Map<String, Object>> criticos = new ArrayList<>();
         List<Map<String, Object>> pedido = new ArrayList<>();
         List<Map<String, Object>> perdidas = new ArrayList<>();
@@ -1647,19 +2186,30 @@ public class Main {
 
         for (MetricaReposicion metrica : metricas) {
             Map<String, Object> detalle = detalleMetricaInteligencia(metrica);
-            BigDecimal unidades = redondearEntero(metrica.cantidadReponer());
-            BigDecimal perdida = redondearEntero(metrica.ventaPerdidaTotal());
-            if (metrica.diasHastaQuiebre() != null
-                    && metrica.diasHastaQuiebre().compareTo(BigDecimal.valueOf(3)) < 0) {
+            BigDecimal unidades = redondearEntero(cantidadPedidoReposicion(metrica));
+            boolean critica = esCriticaReposicion(metrica);
+            BigDecimal precioPromedio = preciosPromedioCategoria.get(normalizarFamilia(metrica.familia()));
+            BigDecimal perdidaEstimada = critica && precioPromedio != null
+                    ? valorSeguro(metrica.puntoReorden())
+                            .subtract(valorSeguro(metrica.stockActualEstimado()))
+                            .max(BigDecimal.ZERO)
+                            .multiply(precioPromedio)
+                            .setScale(0, RoundingMode.HALF_UP)
+                    : null;
+            if (critica) {
                 criticos.add(detalle);
+                if (perdidaEstimada == null) {
+                    perdidaEstimada = redondearEntero(metrica.ventaPerdidaTotal());
+                }
+                Map<String, Object> detallePerdida = new LinkedHashMap<>(detalle);
+                detallePerdida.put("precioPromedioDisponible", perdidaEstimada.signum() >= 0);
+                detallePerdida.put("ventaPerdidaTotal", perdidaEstimada);
+                perdidas.add(detallePerdida);
+                totalPerdidas = totalPerdidas.add(perdidaEstimada);
             }
             if (unidades.signum() > 0) {
                 pedido.add(detalle);
                 totalPedido = totalPedido.add(unidades);
-            }
-            if (perdida.signum() > 0) {
-                perdidas.add(detalle);
-                totalPerdidas = totalPerdidas.add(perdida);
             }
             if (metrica.ocultarEnOnline()) bloqueados.add(detalle);
         }
@@ -1684,9 +2234,16 @@ public class Main {
         detalle.put("familia", traducirFamilia(metrica.familia()));
         detalle.put("codigoFamilia", normalizarFamilia(metrica.familia()));
         detalle.put("clasificacionAbc", metrica.clasificacionAbc());
+        detalle.put("estadoReposicion", estadoReposicion(metrica));
+        detalle.put("diagnosticoSistema", diagnosticoReposicion(metrica));
+        detalle.put("recomendacionComercial", estadoReposicion(metrica).equals("VENTA_LENTA")
+                ? "Lanzar oferta para recuperar caja y mejorar visibilidad web"
+                : estadoReposicion(metrica).equals("STOCK_CRITICO")
+                    ? "Reponer según la cantidad sugerida y priorizar el riesgo de quiebre"
+                    : "Mantener nivel de stock");
         detalle.put("stockActual", metrica.stockActualEstimado());
         detalle.put("puntoReorden", metrica.puntoReorden());
-        detalle.put("cantidadReponer", redondearEntero(metrica.cantidadReponer()));
+        detalle.put("cantidadReponer", redondearEntero(cantidadPedidoReposicion(metrica)));
         detalle.put("diasHastaQuiebre", metrica.diasHastaQuiebre());
         detalle.put("ventaPerdidaTotal", redondearEntero(metrica.ventaPerdidaTotal()));
         detalle.put("ocultarEnOnline", metrica.ocultarEnOnline());
@@ -1737,14 +2294,14 @@ public class Main {
                             .divide(BigDecimal.valueOf(30), 8, RoundingMode.HALF_UP);
                     BigDecimal dias = demanda.signum() > 0
                             ? stock.divide(demanda, 4, RoundingMode.HALF_UP) : BigDecimal.valueOf(999);
-                    BigDecimal reposicion = demanda.multiply(BigDecimal.valueOf(14))
-                            .subtract(stock).max(BigDecimal.ZERO).setScale(0, RoundingMode.HALF_UP);
+                    BigDecimal puntoReorden = calcularPuntoReorden(familia, minimo, demanda);
+                    BigDecimal reposicion = calcularCantidadReponer(stock, puntoReorden);
                     BigDecimal perdida = demanda.subtract(stock).max(BigDecimal.ZERO)
                             .multiply(precioPromedio)
                             .setScale(0, RoundingMode.HALF_UP);
                     resultadoMetricas.add(new MetricaReposicion(
-                            -categoriaId, 1, limpiarNombreSucursal(null, 1), familia, "C",
-                            stock, minimo, minimo.max(demanda.multiply(BigDecimal.valueOf(14))),
+                            -categoriaId, 3, limpiarNombreSucursal(null, 3), familia, "C",
+                            stock, minimo, puntoReorden,
                             reposicion, dias, perdida, "ROTACION_LOCAL", "",
                             dias.compareTo(BigDecimal.valueOf(2)) < 0
                     ));
@@ -1753,9 +2310,43 @@ public class Main {
         } catch (SQLException e) {
             throw new RuntimeException("Error al calcular métricas desde el inventario y ventas locales: " + e.getMessage(), e);
         }
-        return resultadoMetricas.stream()
+        return clasificarMetricasABC(resultadoMetricas.stream()
                 .filter(metrica -> tiendaIdFiltro == null || metrica.tiendaId() == tiendaIdFiltro)
-                .toList();
+                .toList());
+    }
+
+    private static List<MetricaReposicion> clasificarMetricasABC(List<MetricaReposicion> metricas) {
+        Map<Integer, List<MetricaReposicion>> porSucursal = metricas.stream()
+                .collect(Collectors.groupingBy(MetricaReposicion::tiendaId));
+        List<MetricaReposicion> clasificadas = new ArrayList<>();
+        porSucursal.values().forEach(metricasSucursal -> {
+            List<MetricaReposicion> ordenadas = metricasSucursal.stream()
+                    .sorted(Comparator.comparing(
+                            (MetricaReposicion metrica) -> demandaDiariaEstimada(
+                                    metrica.stockActualEstimado(), metrica.diasHastaQuiebre()))
+                            .reversed())
+                    .toList();
+            BigDecimal demandaTotal = ordenadas.stream()
+                    .map(metrica -> demandaDiariaEstimada(metrica.stockActualEstimado(), metrica.diasHastaQuiebre()))
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            BigDecimal acumulada = BigDecimal.ZERO;
+            for (MetricaReposicion metrica : ordenadas) {
+                BigDecimal demanda = demandaDiariaEstimada(metrica.stockActualEstimado(), metrica.diasHastaQuiebre());
+                String abc = metrica.clasificacionAbc();
+                if (demandaTotal.signum() > 0) {
+                    if (acumulada.compareTo(demandaTotal.multiply(new BigDecimal("0.80"))) < 0) abc = "A";
+                    else if (acumulada.compareTo(demandaTotal.multiply(new BigDecimal("0.95"))) < 0) abc = "B";
+                    else abc = "C";
+                }
+                acumulada = acumulada.add(demanda);
+                clasificadas.add(new MetricaReposicion(
+                        metrica.id(), metrica.tiendaId(), metrica.tiendaNombre(), metrica.familia(), abc,
+                        metrica.stockActualEstimado(), metrica.stockMinimoDinamico(), metrica.puntoReorden(),
+                        metrica.cantidadReponer(), metrica.diasHastaQuiebre(), metrica.ventaPerdidaTotal(),
+                        metrica.diagnosticoRotacion(), metrica.accionSugerida(), metrica.ocultarEnOnline()));
+            }
+        });
+        return clasificadas;
     }
 
     private static Map<String, ActividadVentaFamilia> consultarActividadVentasFamilia(
@@ -1849,20 +2440,35 @@ public class Main {
     }
 
     private static Map<String, Object> calcularAnalisisAnual(String familia, int tiendaId, LocalDate fechaCorte) {
-        LocalDate inicioAnual = fechaCorte.minusDays(365);
-        LocalDate inicioConsulta = fechaCorte.minusYears(1).minusDays(29);
+        LocalDate hoy = LocalDate.now(ZoneId.of("America/Santiago"));
+        LocalDate corteHistorico = fechaCorte.equals(hoy) ? hoy.minusDays(1) : fechaCorte;
+        LocalDate inicioAnual = corteHistorico.minusDays(365);
+        LocalDate inicioConsulta = corteHistorico.minusYears(1).minusDays(29);
         if (inicioConsulta.isAfter(inicioAnual)) inicioConsulta = inicioAnual;
         Map<LocalDate, BigDecimal> ventas = new HashMap<>();
         boolean tienePrediccionesKaggle = tablaDisponible("predicciones_demanda");
-        if (tienePrediccionesKaggle) {
-            consultarPrediccionesDemanda(familia, tiendaId, inicioConsulta, fechaCorte)
+        if (tienePrediccionesKaggle && tiendaId != 3) {
+            consultarPrediccionesDemanda(familia, tiendaId, inicioConsulta, corteHistorico)
                     .forEach((fecha, punto) -> {
-                        if (punto.ventaReal() != null) ventas.put(fecha, punto.ventaReal());
+                        if (punto.ventaReal() != null && fecha.isBefore(hoy)) {
+                            ventas.put(fecha, punto.ventaReal());
+                        }
                     });
         }
-        boolean integraVentasPos = tiendaId == 1 || ventas.isEmpty();
+        boolean integraVentasPos = tiendaId == 3;
         if (integraVentasPos) {
-            ventas.putAll(consultarVentasDiarias(familia, inicioConsulta, fechaCorte));
+            Map<LocalDate, BigDecimal> ventasCategoria =
+                    consultarVentasDiarias(familia, inicioConsulta, corteHistorico);
+            Map<LocalDate, BigDecimal> ventasGenerales =
+                    consultarVentasDiarias(null, inicioConsulta, corteHistorico);
+            LocalDate primerDiaPos = ventasGenerales.keySet().stream()
+                    .min(LocalDate::compareTo).orElse(null);
+            if (primerDiaPos != null) {
+                for (LocalDate fecha = primerDiaPos.isBefore(inicioAnual) ? inicioAnual : primerDiaPos;
+                     !fecha.isAfter(corteHistorico); fecha = fecha.plusDays(1)) {
+                    ventas.put(fecha, ventasCategoria.getOrDefault(fecha, BigDecimal.ZERO));
+                }
+            }
         }
         List<LocalDate> fechas = new ArrayList<>();
         List<BigDecimal> valores = new ArrayList<>();
@@ -1872,8 +2478,9 @@ public class Main {
         Map<Integer, Integer> conteoMes = new HashMap<>();
         BigDecimal sumaAnual = BigDecimal.ZERO;
         int cantidadAnual = 0;
-        for (LocalDate fecha = inicioAnual; !fecha.isAfter(fechaCorte); fecha = fecha.plusDays(1)) {
-            BigDecimal venta = ventas.getOrDefault(fecha, BigDecimal.ZERO);
+        for (LocalDate fecha = inicioAnual; !fecha.isAfter(corteHistorico); fecha = fecha.plusDays(1)) {
+            BigDecimal venta = ventas.get(fecha);
+            if (venta == null) continue;
             fechas.add(fecha);
             valores.add(venta);
             sumaDow.merge(fecha.getDayOfWeek(), venta, BigDecimal::add);
@@ -1886,12 +2493,17 @@ public class Main {
 
         BigDecimal sumaReciente = BigDecimal.ZERO;
         BigDecimal sumaAnioAnterior = BigDecimal.ZERO;
+        int diasComparables = 0;
         for (int i = 0; i < 30; i++) {
-            LocalDate fecha = fechaCorte.minusDays(i);
-            sumaReciente = sumaReciente.add(ventas.getOrDefault(fecha, BigDecimal.ZERO));
-            sumaAnioAnterior = sumaAnioAnterior.add(ventas.getOrDefault(fecha.minusYears(1), BigDecimal.ZERO));
+            LocalDate fecha = corteHistorico.minusDays(i);
+            BigDecimal ventaReciente = ventas.get(fecha);
+            BigDecimal ventaAnterior = ventas.get(fecha.minusYears(1));
+            if (ventaReciente == null || ventaAnterior == null) continue;
+            sumaReciente = sumaReciente.add(ventaReciente);
+            sumaAnioAnterior = sumaAnioAnterior.add(ventaAnterior);
+            diasComparables++;
         }
-        BigDecimal crecimientoYoY = sumaAnioAnterior.signum() == 0 ? null
+        BigDecimal crecimientoYoY = diasComparables == 0 || sumaAnioAnterior.signum() == 0 ? null
                 : sumaReciente.subtract(sumaAnioAnterior)
                         .multiply(BigDecimal.valueOf(100))
                         .divide(sumaAnioAnterior, 2, RoundingMode.HALF_UP);

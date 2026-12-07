@@ -8,6 +8,10 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.Comparator;
 import java.util.List;
@@ -33,7 +37,7 @@ public class AsistenteIAService {
             );
         }
 
-        String apiKey = System.getenv("GEMINI_API_KEY");
+        String apiKey = obtenerEnv("GEMINI_API_KEY");
         if (apiKey == null || apiKey.isBlank()) {
             return Map.of(
                     "origen", "RESPALDO_REGLAS",
@@ -91,6 +95,35 @@ public class AsistenteIAService {
                 "origen", "RESPALDO_REGLAS",
                 "respuesta", generarRespaldoDeterminista(pregunta, metricasContexto)
         );
+    }
+
+    private static String obtenerEnv(String clave) {
+        String valor = System.getenv(clave);
+        if (valor != null && !valor.isBlank()) return valor.trim();
+
+        for (Path ruta : List.of(Paths.get(".env"), Paths.get("..", ".env"))) {
+            if (!Files.isRegularFile(ruta)) continue;
+            try {
+                for (String linea : Files.readAllLines(ruta, StandardCharsets.UTF_8)) {
+                    String contenido = linea.trim();
+                    if (contenido.isEmpty() || contenido.startsWith("#")) continue;
+                    int separador = contenido.indexOf('=');
+                    if (separador < 0 || !contenido.substring(0, separador).trim().equals(clave)) continue;
+                    String encontrado = contenido.substring(separador + 1).trim();
+                    if (encontrado.length() >= 2) {
+                        char primero = encontrado.charAt(0);
+                        char ultimo = encontrado.charAt(encontrado.length() - 1);
+                        if ((primero == '"' && ultimo == '"') || (primero == '\'' && ultimo == '\'')) {
+                            encontrado = encontrado.substring(1, encontrado.length() - 1).trim();
+                        }
+                    }
+                    if (!encontrado.isEmpty()) return encontrado;
+                }
+            } catch (java.io.IOException e) {
+                System.err.println("No se pudo leer " + ruta + ": " + e.getMessage());
+            }
+        }
+        return null;
     }
 
     private String generarRespaldoDeterminista(String pregunta, List<MetricaReposicion> metricas) {
