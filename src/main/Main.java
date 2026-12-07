@@ -2040,9 +2040,18 @@ public class Main {
             metricas = calcularMetricasLocales(tiendaIdFiltro);
         } else if (actividad.isEmpty()) {
             List<MetricaReposicion> cargadas = dao.listarMetricasPriorizadas(tiendaIdFiltro);
-            metricas = cargadas.isEmpty()
-                    ? calcularMetricasLocales(tiendaIdFiltro)
-                    : cargadas.stream().map(Main::normalizarSucursalMetrica).toList();
+            if (cargadas.isEmpty()) {
+                metricas = calcularMetricasLocales(tiendaIdFiltro);
+            } else {
+                metricas = new ArrayList<>(cargadas.stream()
+                        .map(Main::normalizarSucursalMetrica).toList());
+                if (tiendaIdFiltro == null || tiendaIdFiltro == 3) {
+                    List<MetricaReposicion> locales = sincronizarMetricasReposicion(dao, 3);
+                    if (locales.isEmpty()) locales = calcularMetricasLocales(3);
+                    metricas.removeIf(metrica -> metrica.tiendaId() == 3);
+                    metricas.addAll(locales);
+                }
+            }
         } else {
             List<MetricaReposicion> locales = sincronizarMetricasReposicion(dao, 3);
             List<MetricaReposicion> kaggle = dao.listarMetricasPriorizadas(null).stream()
@@ -2055,29 +2064,32 @@ public class Main {
             }
             if (metricas.isEmpty()) metricas = calcularMetricasLocales(tiendaIdFiltro);
         }
-        if (actividad.isEmpty()) {
-            return metricas.stream().map(Main::enriquecerDiagnosticoReposicion).toList();
-        }
+        Map<String, BigDecimal> stockPorFamilia = new HashMap<>();
+        dao.obtenerStockActivoPorCategoria().forEach((familia, stock) ->
+                stockPorFamilia.merge(familiaCanonica(familia, 0), valorSeguro(stock), BigDecimal::add));
 
         return metricas.stream().map(metrica -> {
             if (metrica.tiendaId() != 3) return metrica;
             ActividadVentaFamilia venta = actividad.get(normalizarFamilia(metrica.familia()));
-            if (venta == null || venta.unidades.signum() <= 0) return metrica;
-            BigDecimal demandaDiaria = venta.unidades.divide(BigDecimal.valueOf(30), 8, RoundingMode.HALF_UP);
-            BigDecimal stock = metrica.stockActualEstimado() == null
-                    ? BigDecimal.ZERO : metrica.stockActualEstimado().max(BigDecimal.ZERO);
+            BigDecimal demandaDiaria = venta != null && venta.unidades.signum() > 0
+                    ? venta.unidades.divide(BigDecimal.valueOf(30), 8, RoundingMode.HALF_UP)
+                    : demandaDiariaEstimada(metrica.stockActualEstimado(), metrica.diasHastaQuiebre());
+            BigDecimal stock = stockPorFamilia.getOrDefault(
+                    familiaCanonica(metrica.familia(), 0), BigDecimal.ZERO).max(BigDecimal.ZERO);
             BigDecimal dias = demandaDiaria.signum() > 0
                     ? stock.divide(demandaDiaria, 4, RoundingMode.HALF_UP) : BigDecimal.valueOf(999);
             BigDecimal reserva = valorSeguro(metrica.stockMinimoDinamico()).max(BigDecimal.ZERO);
             BigDecimal puntoReorden = calcularPuntoReorden(metrica.familia(), reserva, demandaDiaria);
             BigDecimal unidadesReponer = calcularCantidadReponer(stock, puntoReorden);
-            BigDecimal perdida = demandaDiaria.subtract(stock).max(BigDecimal.ZERO)
-                    .multiply(venta.precioPromedio).setScale(0, RoundingMode.HALF_UP);
+            BigDecimal perdida = venta != null && venta.unidades.signum() > 0
+                    ? demandaDiaria.subtract(stock).max(BigDecimal.ZERO)
+                            .multiply(venta.precioPromedio).setScale(0, RoundingMode.HALF_UP)
+                    : metrica.ventaPerdidaTotal();
             return new MetricaReposicion(
                     metrica.id(), metrica.tiendaId(), limpiarNombreSucursal(metrica.tiendaNombre(), metrica.tiendaId()),
                     metrica.familia(), metrica.clasificacionAbc(), stock, reserva,
                     puntoReorden, unidadesReponer, dias, perdida, metrica.diagnosticoRotacion(),
-                    metrica.accionSugerida(), dias.compareTo(BigDecimal.valueOf(2)) < 0
+                    metrica.accionSugerida(), dias.compareTo(new BigDecimal("2.0")) < 0
             );
         }).map(Main::enriquecerDiagnosticoReposicion)
                 .sorted(Comparator.comparing(MetricaReposicion::diasHastaQuiebre)
