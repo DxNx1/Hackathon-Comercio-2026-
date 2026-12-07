@@ -1181,7 +1181,7 @@
                             </button>
                         </div>
                     </div>
-                    <div class="max-h-[520px] overflow-y-auto">
+                    <div id="intel-prioridades-scroll" class="max-h-[520px] overflow-y-auto">
                         <table class="w-full table-fixed text-left text-[11px]">
                             <thead class="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950 text-[10px] uppercase tracking-wide text-zinc-500">
                                 <tr>
@@ -1339,6 +1339,7 @@
     let metricasInteligencia = [];
     let productosCache = [];
     let serieSeleccionadaInteligencia = null;
+    let seriesNoGraficablesInteligencia = new Set();
     let graficoPrediccion = null;
     let solicitudInteligencia = 0;
     let resumenInteligencia = null;
@@ -1670,6 +1671,9 @@
     }
 
     function ordenarPrioridadesInteligencia(a, b) {
+        const stockCriticoA = Number(a.stockActualEstimado || 0) <= Number(a.puntoReorden || 0);
+        const stockCriticoB = Number(b.stockActualEstimado || 0) <= Number(b.puntoReorden || 0);
+        if (stockCriticoA !== stockCriticoB) return stockCriticoA ? -1 : 1;
         const diasA = Number(a.diasHastaQuiebre);
         const diasB = Number(b.diasHastaQuiebre);
         const coberturaA = tieneCoberturaConocidaInteligencia(a) ? diasA : Number.POSITIVE_INFINITY;
@@ -1694,9 +1698,11 @@
     }
 
     function renderTablaInteligencia(metricas) {
+        seriesNoGraficablesInteligencia.clear();
         const cuerpo = document.getElementById('intel-tabla-prioridades');
         const ordenadas = [...metricas].sort(ordenarPrioridadesInteligencia);
         document.getElementById('intel-conteo').innerText = `${ordenadas.length} ${ordenadas.length === 1 ? 'familia' : 'familias'}`;
+        document.getElementById('intel-prioridades-scroll').scrollTop = 0;
         cuerpo.innerHTML = ordenadas.map((metrica, indice) => {
             const abc = String(metrica.clasificacionAbc || 'C').toUpperCase();
             const clasesAbc = {
@@ -1705,13 +1711,19 @@
                 C: 'bg-zinc-800 text-zinc-300 border-zinc-700'
             };
             const etiquetasAbc = { A: 'A · Alta', B: 'B · Media', C: 'C · Baja' };
-            const diagnosticos = {
-                ALTA_ROTACION: 'Se vende rápido',
-                NO_SE_CONOCE: 'Pocas ventas: necesita más visibilidad',
-                NO_SE_QUIERE: 'Mercadería de venta lenta'
-            };
-            const accionSugerida = accionAmigableInteligencia(metrica.accionSugerida);
             const bloqueado = metrica.ocultarEnOnline === true;
+            const stockActual = Number(metrica.stockActualEstimado) || 0;
+            const puntoReorden = Number(metrica.puntoReorden) || 0;
+            const cantidadReponer = Number(metrica.cantidadReponer) || 0;
+            const diasCobertura = Number(metrica.diasHastaQuiebre);
+            const stockCritico = stockActual <= puntoReorden;
+            const ventaLenta = !stockCritico && abc === 'C' && diasCobertura > 14;
+            const requiereReposicion = stockCritico && cantidadReponer > 0;
+            const diagnosticoVisible = stockCritico
+                ? `Stock crítico: se agota en ${formatNumeroInteligencia(metrica.diasHastaQuiebre, 1)} días`
+                : ventaLenta
+                    ? 'Mercadería de venta lenta: conviene lanzar oferta para recuperar caja'
+                    : 'Mantener nivel de stock';
             return `<tr class="intel-fila cursor-pointer border-l-2 border-l-transparent transition hover:bg-zinc-800/60 ${indice === 0 ? 'bg-indigo-500/10 border-l-indigo-500' : ''}"
                         data-intel-tienda="${escaparHTML(String(metrica.tiendaId ?? ''))}"
                         data-intel-familia="${escaparHTML(String(metrica.familia || ''))}">
@@ -1726,9 +1738,8 @@
                 </td>
                 <td class="whitespace-nowrap px-2.5 py-2.5 ${tieneCoberturaConocidaInteligencia(metrica) && Number(metrica.diasHastaQuiebre) < 3 ? 'font-bold text-rose-300' : 'text-zinc-300'}">${formatNumeroInteligencia(metrica.diasHastaQuiebre, 1)} días</td>
                 <td class="px-2.5 py-2.5">
-                    <span title="${escaparHTML(accionSugerida)}" class="block whitespace-nowrap font-semibold text-zinc-200">${escaparHTML(diagnosticos[metrica.diagnosticoRotacion] || 'Sin diagnóstico')}</span>
-                    <span title="${escaparHTML(accionSugerida)}" class="mt-0.5 block max-w-[11rem] line-clamp-2 text-xs leading-snug text-slate-300">${escaparHTML(accionSugerida)}</span>
-                    ${Number(metrica.cantidadReponer) > 0
+                    <span title="${escaparHTML(diagnosticoVisible)}" class="block max-w-[15rem] whitespace-normal font-semibold text-zinc-200">${escaparHTML(diagnosticoVisible)}</span>
+                    ${requiereReposicion
                         ? `<button type="button" onclick="abrirDesgloseReposicion(event, ${Number(metrica.id)}, ${Number(metrica.cantidadReponer) || 0})" title="Ver productos y unidades sugeridas"
                             class="mt-1 inline-flex whitespace-nowrap rounded-md bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300 transition hover:bg-indigo-500/20">
                             Reponer ${formatNumeroInteligencia(metrica.cantidadReponer)} u.
@@ -1910,11 +1921,15 @@
             document.getElementById('intel-kpi-reponer').innerText = formatNumeroInteligencia(resumen.pedidoSugeridoTotal);
             document.getElementById('intel-kpi-perdida').innerText = `$${formatNumeroInteligencia(resumen.ventasPerdidas)}`;
             const perdidaDetalle = document.getElementById('intel-kpi-perdida-detalle');
-            const sinPerdidas = Number(resumen.ventasPerdidas) === 0;
-            perdidaDetalle.innerText = sinPerdidas
-                ? 'No hay pérdida por quiebres en los datos consultados'
-                : 'Monto estimado o registrado por quiebres';
-            perdidaDetalle.className = `mt-1 text-[10px] ${sinPerdidas ? 'text-emerald-400' : 'text-zinc-500'}`;
+            const familiasSinPrecio = resumen.detallePerdidas.filter(detalle =>
+                detalle.precioPromedioDisponible === false
+            ).length;
+            perdidaDetalle.innerText = familiasSinPrecio
+                ? `${familiasSinPrecio} familias críticas sin precio promedio; no incluidas en la estimación`
+                : Number(resumen.ventasPerdidas) === 0
+                    ? 'Sin brecha monetaria estimada bajo el punto de reorden'
+                    : 'Estimación para familias bajo el punto de reorden';
+            perdidaDetalle.className = `mt-1 text-[10px] ${familiasSinPrecio ? 'text-amber-400' : Number(resumen.ventasPerdidas) === 0 ? 'text-emerald-400' : 'text-zinc-500'}`;
             document.getElementById('intel-kpi-omnicanal').innerText = formatNumeroInteligencia(resumen.familiasProtegidas);
             renderTablaInteligencia(metricasFiltradas);
             return true;
@@ -1945,9 +1960,9 @@
         if (tipo === 'criticos') {
             const detalles = resumenInteligencia.detalleCriticos;
             titulo = 'Productos por Agotarse';
-            subtitulo = `${detalles.length} familias y sucursales con menos de 3 días de cobertura.`;
+            subtitulo = `${detalles.length} familias y sucursales bajo su punto de reorden.`;
             html = detalles.length ? tablaDetalleFamiliasKpi(detalles, 'criticos') :
-                mensajeVacioKpi('Inventario estable', 'No hay familias con cobertura menor a 3 días.');
+                mensajeVacioKpi('Inventario estable', 'No hay familias bajo su punto de reorden.');
         } else if (tipo === 'pedido') {
             const detalles = resumenInteligencia.detallePedido;
             titulo = 'Pedido Sugerido Total';
@@ -1958,10 +1973,12 @@
         } else if (tipo === 'perdidas') {
             const detalles = resumenInteligencia.detallePerdidas;
             titulo = 'Pérdida por Quiebre de Stock';
-            subtitulo = `$${formatNumeroInteligencia(resumenInteligencia.ventasPerdidas)} CLP según las métricas disponibles.`;
-            html = Number(resumenInteligencia.ventasPerdidas) === 0
-                ? mensajeVacioKpi('Sin pérdidas por quiebre', 'No hay familias con ventas perdidas registradas.')
-                : tablaDetalleFamiliasKpi(detalles, 'perdidas');
+            const familiasSinPrecio = detalles.filter(detalle => detalle.precioPromedioDisponible === false).length;
+            subtitulo = `$${formatNumeroInteligencia(resumenInteligencia.ventasPerdidas)} CLP estimados para familias bajo su punto de reorden`
+                + (familiasSinPrecio ? `; ${familiasSinPrecio} sin precio promedio disponible.` : '.');
+            html = detalles.length
+                ? tablaDetalleFamiliasKpi(detalles, 'perdidas')
+                : mensajeVacioKpi('Sin pérdidas por quiebre', 'No hay familias bajo su punto de reorden.');
         } else if (tipo === 'bloqueados') {
             const familias = resumenInteligencia.detalleBloqueados;
             titulo = 'Bloqueados en Web (Reserva Local)';
@@ -1985,7 +2002,9 @@
             const esPerdida = modo === 'perdidas';
             const esPedido = modo === 'pedido';
             const valor = esPerdida
-                ? `<span class="font-semibold text-amber-300">$${formatNumeroInteligencia(detalle.ventaPerdidaTotal)}</span>`
+                ? detalle.precioPromedioDisponible === false
+                    ? '<span class="text-zinc-500">Sin dato de precio</span>'
+                    : `<span class="font-semibold text-amber-300">$${formatNumeroInteligencia(detalle.ventaPerdidaTotal)}</span>`
                 : esPedido
                     ? `<span class="font-semibold text-sky-300">${formatNumeroInteligencia(cantidad)} u.</span>`
                     : `<span class="rounded-full px-2 py-1 text-[10px] font-semibold ${Number(detalle.diasHastaQuiebre) < 2 ? 'bg-rose-500/10 text-rose-300' : 'bg-amber-500/10 text-amber-300'}">${formatNumeroInteligencia(detalle.diasHastaQuiebre, 1)} días</span>`;
@@ -2002,7 +2021,7 @@
                 <td class="px-3 py-3 text-right">${valor}</td>${accion}
             </tr>`;
         }).join('');
-        const encabezadoValor = modo === 'perdidas' ? 'Pérdida registrada'
+        const encabezadoValor = modo === 'perdidas' ? 'Pérdida estimada'
             : modo === 'pedido' ? 'Unidades sugeridas' : 'Cobertura';
         return `<div class="overflow-x-auto rounded-xl border border-zinc-800">
             <table class="w-full min-w-[620px] text-left text-xs">
@@ -2248,11 +2267,36 @@
         document.getElementById('intel-grafico-vacio').classList.remove('hidden');
     }
 
+    function excluirSerieSinGraficoInteligencia(metrica) {
+        const tiendaId = String(metrica.tiendaId);
+        const familia = String(metrica.familia);
+        const claveSerie = `${tiendaId}::${familia}`;
+        seriesNoGraficablesInteligencia.add(claveSerie);
+        metricasInteligencia = metricasInteligencia.filter(item =>
+            !(String(item.tiendaId) === tiendaId && String(item.familia) === familia)
+        );
+        document.querySelectorAll('.intel-fila').forEach(fila => {
+            if (fila.dataset.intelTienda === tiendaId && fila.dataset.intelFamilia === familia) fila.remove();
+        });
+        const cantidadFilas = document.querySelectorAll('.intel-fila').length;
+        document.getElementById('intel-conteo').innerText =
+            `${cantidadFilas} ${cantidadFilas === 1 ? 'familia' : 'familias'}`;
+    }
+
     async function seleccionarSerieInteligencia(tiendaId, familia) {
+        const claveSerie = `${tiendaId}::${familia}`;
+        if (seriesNoGraficablesInteligencia.has(claveSerie)) {
+            notificar('Esta categoría no tiene una serie disponible para graficar.', 'error');
+            return;
+        }
         const metrica = metricasInteligencia.find(item =>
             String(item.tiendaId) === String(tiendaId) && String(item.familia) === String(familia)
         );
-        if (!metrica) return;
+        if (!metrica) {
+            limpiarGraficoPrediccion('No se encontró una serie para esta categoría');
+            notificar('No se encontró una serie asociada a la categoría seleccionada.', 'error');
+            return;
+        }
         const solicitudSerie = ++solicitudSerieInteligencia;
         serieSeleccionadaInteligencia = metrica;
         document.querySelectorAll('.intel-fila').forEach(fila => {
@@ -2336,7 +2380,7 @@
                         },
                         {
                             label: 'Promedio Histórico',
-                            data: puntos.map(punto => numeroONulo(punto.prediccionBaseline)),
+                            data: puntos.map(() => numeroONulo(datos.promedioHistoricoGrafico)),
                             borderColor: '#FBBF24',
                             backgroundColor: '#FBBF24',
                             pointRadius: 0,
@@ -2481,6 +2525,7 @@
         selector.max = hoy;
         if (selector.value > hoy) selector.value = hoy;
         if (serieSeleccionadaInteligencia) {
+            seriesNoGraficablesInteligencia.clear();
             seleccionarSerieInteligencia(serieSeleccionadaInteligencia.tiendaId, serieSeleccionadaInteligencia.familia);
         }
     }
@@ -2627,7 +2672,18 @@
 
     document.getElementById('intel-tabla-prioridades').addEventListener('click', evento => {
         const fila = evento.target.closest('.intel-fila');
-        if (fila) seleccionarSerieInteligencia(fila.dataset.intelTienda, fila.dataset.intelFamilia);
+        if (!fila) return;
+        const tiendaId = fila.dataset.intelTienda;
+        const familia = fila.dataset.intelFamilia;
+        const existeSerie = metricasInteligencia.some(item =>
+            String(item.tiendaId) === String(tiendaId) && String(item.familia) === String(familia)
+        );
+        if (!existeSerie) {
+            limpiarGraficoPrediccion('No se encontró una serie para esta categoría');
+            notificar('No se encontró una serie asociada a la categoría seleccionada.', 'error');
+            return;
+        }
+        seleccionarSerieInteligencia(tiendaId, familia);
     });
 
     function formatearRespuestaIA(texto) {

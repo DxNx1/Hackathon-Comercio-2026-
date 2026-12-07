@@ -9,7 +9,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -21,11 +20,38 @@ public class PrediccionDAO {
 
     public List<MetricaReposicion> listarMetricasPriorizadas(Integer tiendaIdFiltro) {
         String sqlBase = """
-            SELECT id, tienda_id, tienda_nombre, familia, clasificacion_abc,
+            WITH demanda AS (
+                SELECT m.*,
+                       CASE WHEN m.dias_hasta_quiebre > 0
+                            THEN GREATEST(COALESCE(m.stock_actual_estimado, 0), 0)
+                                 / m.dias_hasta_quiebre
+                            ELSE 0 END AS demanda_diaria,
+                       SUM(CASE WHEN m.dias_hasta_quiebre > 0
+                                THEN GREATEST(COALESCE(m.stock_actual_estimado, 0), 0)
+                                     / m.dias_hasta_quiebre
+                                ELSE 0 END)
+                           OVER (PARTITION BY m.tienda_id) AS demanda_total,
+                       SUM(CASE WHEN m.dias_hasta_quiebre > 0
+                                THEN GREATEST(COALESCE(m.stock_actual_estimado, 0), 0)
+                                     / m.dias_hasta_quiebre
+                                ELSE 0 END)
+                           OVER (PARTITION BY m.tienda_id
+                                 ORDER BY CASE WHEN m.dias_hasta_quiebre > 0
+                                               THEN GREATEST(COALESCE(m.stock_actual_estimado, 0), 0)
+                                                    / m.dias_hasta_quiebre
+                                               ELSE 0 END DESC, m.familia
+                                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS demanda_acumulada
+                FROM metricas_reposicion m
+            )
+            SELECT id, tienda_id, tienda_nombre, familia,
+                   CASE WHEN demanda_total <= 0 THEN clasificacion_abc
+                        WHEN demanda_acumulada - demanda_diaria < demanda_total * 0.80 THEN 'A'
+                        WHEN demanda_acumulada - demanda_diaria < demanda_total * 0.95 THEN 'B'
+                        ELSE 'C' END AS clasificacion_abc,
                    stock_actual_estimado, stock_minimo_dinamico, punto_reorden,
                    cantidad_reponer, dias_hasta_quiebre, venta_perdida_total,
                    diagnostico_rotacion, accion_sugerida, ocultar_en_online
-            FROM metricas_reposicion
+            FROM demanda
             """;
         String sql = tiendaIdFiltro != null
                 ? sqlBase + " WHERE tienda_id = ? ORDER BY dias_hasta_quiebre ASC, clasificacion_abc ASC"
@@ -148,21 +174,26 @@ public class PrediccionDAO {
 
     public Map<String, Map<LocalDate, BigDecimal>> obtenerVentasRealesDiarias(LocalDate desde, LocalDate hasta) {
         String sql = """
-            SELECT UPPER(TRIM(c.nombre)) AS familia, DATE(v.fecha) AS fecha,
+            SELECT UPPER(TRIM(c.nombre)) AS familia,
+                   (v.fecha AT TIME ZONE 'America/Santiago')::date AS fecha,
                    SUM(dv.cantidad) AS unidades_vendidas
             FROM venta v
             INNER JOIN detalle_venta dv ON dv.id_venta = v.id_venta
             INNER JOIN producto p ON p.id_producto = dv.id_producto
             INNER JOIN categoria c ON c.id_categoria = p.id_categoria
-            WHERE v.fecha >= ? AND v.fecha < ?
-            GROUP BY UPPER(TRIM(c.nombre)), DATE(v.fecha)
-            ORDER BY DATE(v.fecha)
+            WHERE (v.fecha AT TIME ZONE 'America/Santiago')::date >= ?
+              AND (v.fecha AT TIME ZONE 'America/Santiago')::date < ?
+              AND (v.fecha AT TIME ZONE 'America/Santiago')::date
+                    < (CURRENT_TIMESTAMP AT TIME ZONE 'America/Santiago')::date
+            GROUP BY UPPER(TRIM(c.nombre)),
+                     (v.fecha AT TIME ZONE 'America/Santiago')::date
+            ORDER BY fecha
             """;
         Map<String, Map<LocalDate, BigDecimal>> ventas = new HashMap<>();
         try (Connection conexion = ConexionBD.conectar();
              PreparedStatement sentencia = conexion.prepareStatement(sql)) {
-            sentencia.setTimestamp(1, Timestamp.valueOf(desde.atStartOfDay()));
-            sentencia.setTimestamp(2, Timestamp.valueOf(hasta.plusDays(1).atStartOfDay()));
+            sentencia.setObject(1, desde);
+            sentencia.setObject(2, hasta.plusDays(1));
             try (ResultSet resultado = sentencia.executeQuery()) {
                 while (resultado.next()) {
                     String familia = resultado.getString("familia");
