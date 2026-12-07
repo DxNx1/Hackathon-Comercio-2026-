@@ -3181,6 +3181,7 @@
         const res = await (await apiFetch('/api/inventario/ajustar', { method: 'POST', body: JSON.stringify({ idProducto, diferencia, referencia }) })).json();
         cerrarModalAjuste();
         if (res.ok) {
+            inteligenciaDesactualizada = true;
             notificar('Stock actualizado y registrado en Kardex');
             cargarTodo();
         } else {
@@ -3715,6 +3716,7 @@
                 }
             }
             if (!res.ok) throw new Error(data.error || 'No se pudo registrar la compra');
+            inteligenciaDesactualizada = true;
             const unidades = carritoCompra.reduce((suma, item) => suma + item.cantidad, 0);
             notificar(`Compra #${data.idCompra} · ${unidades} ${unidades === 1 ? 'unidad' : 'unidades'}${proveedorFactura ? ` · ${proveedorFactura}` : ''}`);
             carritoCompra = [];
